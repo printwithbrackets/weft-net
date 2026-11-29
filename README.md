@@ -313,19 +313,20 @@ or vice versa), and position updates unreliable-sequenced on channel 2.
   concurrent in-flight reassemblies are capped with oldest-eviction, and
   incomplete ones expire after 8 seconds -- an attacker sending bogus
   fragment headers can't grow memory without bound.
-- **No peer authentication.** The key exchange is ephemeral and
-  unauthenticated, so neither side can verify who it is talking to. An
-  active on-path attacker, meaning one who can modify, drop or inject
-  datagrams (a hostile Wi-Fi network or router, for example), can run a
-  separate handshake with each side and then read and change all traffic.
-  Encryption here protects against passive eavesdropping and against
-  off-path attackers. It does not protect against an active
-  man-in-the-middle. The handshake transcript binding above stops silent
-  edits to the handshake itself, but it cannot tell a genuine server from an
-  impersonator. If you need authentication today, do it in your
-  application (for example, exchange a MAC or signature over the
-  connection using a secret or key you already trust) or run weft-net inside
-  a VPN or other authenticated tunnel.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d202ed54bf94514b63da66493c67bbfdbf30165406f7509621112d41db9cd57c -->
+
+- **No peer authentication.** Ephemeral key exchange does not identify
+  either peer. Encryption protects against passive eavesdroppers and
+  off-path attackers, but an active on-path attacker can establish separate
+  connections with both sides and read or alter their traffic. Transcript
+  binding detects edits to handshake fields; it does not authenticate a peer.
+  For authentication, run weft-net inside a VPN or another authenticated
+  tunnel. An application-level MAC or signature over a fresh challenge alone
+  can be relayed between the two connections and does not stop this attack.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **What else this is not:** a substitute for validating application-level
   input, or a library that has been through a professional security audit.
   "Security first" here means the transport layer doesn't hand an
