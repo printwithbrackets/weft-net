@@ -256,6 +256,10 @@ typedef struct {
      * than a CONNECT_RESPONSE (65). */
     uint8_t retry_packet[WN_CONNECT_MAX_PACKET_SIZE];
     uint16_t retry_packet_len;
+    /* Server role only: the CONNECT_REQUEST exactly as received. Together with
+     * the CONNECT_CHALLENGE kept in retry_packet it forms the handshake
+     * transcript that the session keys are bound to (see derive_session_keys). */
+    uint8_t request_packet[WN_CONNECT_REQUEST_SIZE];
     uint64_t last_retry_ms;
     /* True once the entry's peer RE-SENT its REQUEST and the server
      * refreshed the challenge in the existing-entry path. Never set by
@@ -1141,16 +1145,44 @@ typedef struct {
     uint8_t c2s_salt[12], s2c_salt[12];
 } session_keys_t;
 
+/* Derives the four per-session secrets. The HKDF info input carries the
+ * handshake transcript: the CONNECT_REQUEST and CONNECT_CHALLENGE exactly as
+ * the client sent them and the server answered them. Those packets are
+ * cleartext and carry the protocol version, requested channel count, both
+ * capability sets, both public keys and both nonces, so binding the keys to
+ * their bytes means any edit made in flight leaves the two peers with
+ * different keys and the handshake fails at the first encrypted packet.
+ * Without this an on-path attacker could, for example, strip capability bits
+ * from the CHALLENGE and silently downgrade the connection.
+ *
+ * Both packets have fixed sizes, so the concatenation is unambiguous. */
 static bool derive_session_keys(const uint8_t shared[32], const uint8_t client_nonce[16],
-                                 const uint8_t server_nonce[16], session_keys_t *out) {
+                                 const uint8_t server_nonce[16],
+                                 const uint8_t request[WN_CONNECT_REQUEST_SIZE],
+                                 const uint8_t challenge[WN_CONNECT_CHALLENGE_SIZE],
+                                 session_keys_t *out) {
+    static const struct { const char *label; size_t len; } labels[4] = {
+        { "weft-net v1 c2s key",  19 },
+        { "weft-net v1 s2c key",  19 },
+        { "weft-net v1 c2s salt", 20 },
+        { "weft-net v1 s2c salt", 20 },
+    };
+    uint8_t *outs[4] = { out->c2s_key, out->s2c_key, out->c2s_salt, out->s2c_salt };
+    size_t out_lens[4] = { 32, 32, 12, 12 };
+
     uint8_t salt[32];
     memcpy(salt, client_nonce, 16);
     memcpy(salt + 16, server_nonce, 16);
+
+    uint8_t info[20 + WN_CONNECT_REQUEST_SIZE + WN_CONNECT_CHALLENGE_SIZE];
     bool ok = true;
-    ok &= wn_crypto_hkdf_sha256(shared, 32, salt, 32, (const uint8_t *)"weft-net v1 c2s key", 19, out->c2s_key, 32);
-    ok &= wn_crypto_hkdf_sha256(shared, 32, salt, 32, (const uint8_t *)"weft-net v1 s2c key", 19, out->s2c_key, 32);
-    ok &= wn_crypto_hkdf_sha256(shared, 32, salt, 32, (const uint8_t *)"weft-net v1 c2s salt", 20, out->c2s_salt, 12);
-    ok &= wn_crypto_hkdf_sha256(shared, 32, salt, 32, (const uint8_t *)"weft-net v1 s2c salt", 20, out->s2c_salt, 12);
+    for (int i = 0; i < 4; i++) {
+        size_t n = 0;
+        memcpy(info + n, labels[i].label, labels[i].len); n += labels[i].len;
+        memcpy(info + n, request, WN_CONNECT_REQUEST_SIZE); n += WN_CONNECT_REQUEST_SIZE;
+        memcpy(info + n, challenge, WN_CONNECT_CHALLENGE_SIZE); n += WN_CONNECT_CHALLENGE_SIZE;
+        ok &= wn_crypto_hkdf_sha256(shared, 32, salt, 32, info, n, outs[i], out_lens[i]);
+    }
     return ok;
 }
 
@@ -1240,6 +1272,16 @@ static void handle_connect_request(wn_endpoint_t *ep, const uint8_t *buf, size_t
         channel_count = ep->config.channel_count;
     }
 
+    /* Generate the ephemeral keypair before taking pending_lock. Key
+     * generation costs tens of microseconds, and the I/O thread, the retry
+     * timer and the RESPONSE handler all contend for this lock, so doing it
+     * inside the critical section would stall them for every admitted REQUEST.
+     * The price is one wasted keygen when the checks below find the request
+     * is a duplicate or the table is full, which the handshake rate limiter
+     * already bounds. */
+    wn_keypair_t *new_keypair = wn_keypair_generate();
+    if (!new_keypair) return;
+
     pthread_mutex_lock(&ep->pending_lock);
     /* A retransmitted REQUEST for a handshake still in flight: refresh the
      * CHALLENGE retry timer instead of allocating a second pending entry
@@ -1257,6 +1299,7 @@ static void handle_connect_request(wn_endpoint_t *ep, const uint8_t *buf, size_t
         existing->last_retry_ms = now;
         existing->req_refreshed = true;
         pthread_mutex_unlock(&ep->pending_lock);
+        wn_keypair_free(new_keypair);
         ep_send_wn(ep, &faddr, flen, copy, clen);
         return;
     }
@@ -1268,11 +1311,11 @@ static void handle_connect_request(wn_endpoint_t *ep, const uint8_t *buf, size_t
          * silently dropping: clients learn the truth immediately, and the
          * rate limiter above bounds the reply volume. */
         pthread_mutex_unlock(&ep->pending_lock);
+        wn_keypair_free(new_keypair);
         send_denied(ep, from, from_len, WN_DENY_SERVER_FULL);
         return;
     }
-    p->my_keypair = wn_keypair_generate();
-    if (!p->my_keypair) { memset(p, 0, sizeof(*p)); pthread_mutex_unlock(&ep->pending_lock); return; }
+    p->my_keypair = new_keypair;
     p->in_use = true;
     p->role = PENDING_SERVER_AWAIT_RESPONSE;
     memcpy(&p->addr, from, sizeof(*from));
@@ -1284,6 +1327,7 @@ static void handle_connect_request(wn_endpoint_t *ep, const uint8_t *buf, size_t
     p->channel_count = channel_count;
     p->peer_caps = client_caps;
     p->created_ms = now;
+    memcpy(p->request_packet, buf, WN_CONNECT_REQUEST_SIZE); /* len >= REQUEST_SIZE checked above */
 
     uint8_t addr_bytes[19];
     size_t addr_bytes_len = normalize_addr_bytes(from, addr_bytes);
@@ -1351,7 +1395,9 @@ static void handle_connect_response(wn_endpoint_t *ep, const uint8_t *buf, size_
     uint8_t shared[32];
     bool ok = wn_crypto_x25519(p->my_keypair, p->peer_pubkey, shared);
     session_keys_t keys;
-    if (ok) ok = derive_session_keys(shared, p->peer_nonce /*client nonce*/, p->my_nonce /*server nonce*/, &keys);
+    if (ok) ok = p->retry_packet_len == WN_CONNECT_CHALLENGE_SIZE;
+    if (ok) ok = derive_session_keys(shared, p->peer_nonce /*client nonce*/, p->my_nonce /*server nonce*/,
+                                     p->request_packet, p->retry_packet /*our CHALLENGE*/, &keys);
     wn_crypto_wipe(shared, sizeof(shared));
     if (!ok) { release_pending_locked(p); pthread_mutex_unlock(&ep->pending_lock); return; }
 
@@ -1432,7 +1478,10 @@ static void handle_connect_challenge(wn_endpoint_t *ep, const uint8_t *buf, size
     uint8_t shared[32];
     bool ok = wn_crypto_x25519(p->my_keypair, server_pub, shared);
     session_keys_t keys;
-    if (ok) ok = derive_session_keys(shared, p->my_nonce /*client nonce*/, server_nonce, &keys);
+    /* retry_packet still holds our REQUEST here: it is replaced by the RESPONSE below. */
+    if (ok) ok = p->retry_packet_len == WN_CONNECT_REQUEST_SIZE;
+    if (ok) ok = derive_session_keys(shared, p->my_nonce /*client nonce*/, server_nonce,
+                                     p->retry_packet /*our REQUEST*/, buf /*their CHALLENGE*/, &keys);
     wn_crypto_wipe(shared, sizeof(shared));
     if (!ok) { release_pending_locked(p); pthread_mutex_unlock(&ep->pending_lock); return; }
 
@@ -1538,7 +1587,15 @@ static void process_discovery_packet(wn_endpoint_t *ep, const uint8_t *buf, size
     uint8_t type = buf[0];
     if (type == WN_PKT_DISCOVERY_REQUEST && ep->is_server) {
         if (ep->config.transport == WN_TRANSPORT_WEBSOCKET) return; /* discovery is UDP/LAN only */
-        if (len < WN_DISCOVERY_REQUEST_SIZE) return;
+        /* Reflection bound: the datagram's source address is unauthenticated
+         * and can be spoofed, so only answer probes at least as large as the
+         * largest reply. The reply can then never be bigger than the probe,
+         * which means this server cannot be used to multiply traffic aimed at
+         * a victim. Checked before the rate limiter so undersized junk does
+         * not spend the discovery budget either. */
+        _Static_assert(WN_DISCOVERY_REQUEST_PADDED_SIZE >= WN_DISCOVERY_RESPONSE_MIN_SIZE + WN_SERVER_NAME_MAX - 1,
+                       "a padded probe must be at least as large as the biggest discovery reply");
+        if (len < WN_DISCOVERY_REQUEST_PADDED_SIZE) return;
         uint32_t magic = wn_get_u32(buf + 1);
         if (magic != WN_MAGIC) return;
         uint32_t nonce = wn_get_u32(buf + 5);
@@ -2751,7 +2808,9 @@ wn_result_t wn_discovery_probe(wn_endpoint_t *ep, uint16_t discovery_port, int t
     uint32_t nonce = 0;
     while (nonce == 0) wn_crypto_random((uint8_t *)&nonce, sizeof(nonce));
     ep->discovery_expected_nonce = nonce;
-    uint8_t out[WN_DISCOVERY_REQUEST_SIZE];
+    /* Zero-padded to the size servers require (see process_discovery_packet). */
+    uint8_t out[WN_DISCOVERY_REQUEST_PADDED_SIZE];
+    memset(out, 0, sizeof(out));
     out[0] = WN_PKT_DISCOVERY_REQUEST;
     wn_put_u32(out + 1, WN_MAGIC);
     wn_put_u32(out + 5, nonce);

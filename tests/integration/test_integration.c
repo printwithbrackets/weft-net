@@ -640,7 +640,10 @@ TEST(test_discovery_rate_limited) {
 
     /* Well above WN_RATE_LIMIT_MAX_PER_WINDOW (200), all in one window. */
     const int flood = 300;
-    uint8_t req[WN_DISCOVERY_REQUEST_SIZE];
+    /* Padded to the minimum size a server answers (undersized probes are
+     * ignored before the rate limiter, see the reflection-bound tests). */
+    uint8_t req[WN_DISCOVERY_REQUEST_PADDED_SIZE];
+    memset(req, 0, sizeof(req));
     req[0] = WN_PKT_DISCOVERY_REQUEST;
     wn_put_u32(req + 1, WN_MAGIC);
     for (int i = 0; i < flood; i++) {
@@ -1894,6 +1897,221 @@ TEST(test_udp_flood_does_not_starve_connection_ticks) {
     wn_endpoint_destroy(server);
 }
 
+/* ---- handshake transcript binding ----
+ *
+ * The CONNECT_REQUEST / CONNECT_CHALLENGE packets travel in cleartext and
+ * carry negotiated parameters (capabilities, requested channel count). The
+ * session keys must be bound to the exact bytes each side sent and received,
+ * so an on-path attacker who edits those fields makes the two sides derive
+ * different keys and the handshake fails, instead of silently downgrading
+ * the connection. The relay below sits between a real client and server and
+ * edits one field of one handshake packet in flight. */
+
+typedef enum {
+    RELAY_PASS_THROUGH,
+    RELAY_TAMPER_CHALLENGE_CAPS,   /* flip a capability bit the server advertised */
+    RELAY_TAMPER_REQUEST_CHANNELS, /* change the channel count the client requested */
+} relay_mode_t;
+
+typedef struct {
+    int client_side;                 /* bound to the port the client dials */
+    int server_side;                 /* ephemeral, the address the server sees */
+    struct sockaddr_in server_addr;
+    struct sockaddr_in client_addr;
+    bool have_client;
+    relay_mode_t mode;
+    atomic_bool stop;
+    atomic_int tampered;             /* how many packets were actually edited */
+} relay_t;
+
+static void *relay_main(void *arg) {
+    relay_t *r = (relay_t *)arg;
+    uint8_t buf[2048];
+    while (!atomic_load(&r->stop)) {
+        struct pollfd fds[2] = {
+            { .fd = r->client_side, .events = POLLIN },
+            { .fd = r->server_side, .events = POLLIN },
+        };
+        if (poll(fds, 2, 20) <= 0) continue;
+
+        if (fds[0].revents & POLLIN) {
+            struct sockaddr_in from; socklen_t fl = sizeof(from);
+            ssize_t n = recvfrom(r->client_side, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
+            if (n > 0) {
+                r->client_addr = from;
+                r->have_client = true;
+                if (r->mode == RELAY_TAMPER_REQUEST_CHANNELS &&
+                    buf[0] == WN_PKT_CONNECT_REQUEST && n == WN_CONNECT_REQUEST_SIZE) {
+                    buf[7] = (uint8_t)(buf[7] == 2 ? 3 : 2); /* requested_channels */
+                    atomic_fetch_add(&r->tampered, 1);
+                }
+                sendto(r->server_side, buf, (size_t)n, 0,
+                       (struct sockaddr *)&r->server_addr, sizeof(r->server_addr));
+            }
+        }
+        if (fds[1].revents & POLLIN) {
+            ssize_t n = recv(r->server_side, buf, sizeof(buf), 0);
+            if (n > 0 && r->have_client) {
+                if (r->mode == RELAY_TAMPER_CHALLENGE_CAPS &&
+                    buf[0] == WN_PKT_CONNECT_CHALLENGE && n == WN_CONNECT_CHALLENGE_SIZE) {
+                    size_t caps_off = 1 + 32 + 16 + 16; /* server_caps */
+                    wn_put_u32(buf + caps_off, wn_get_u32(buf + caps_off) ^ WN_CAP_PRIORITY);
+                    atomic_fetch_add(&r->tampered, 1);
+                }
+                sendto(r->client_side, buf, (size_t)n, 0,
+                       (struct sockaddr *)&r->client_addr, sizeof(r->client_addr));
+            }
+        }
+    }
+    return NULL;
+}
+
+/* Runs a full connect attempt through the relay. Returns true when the client
+ * reached CONNECTED. *tampered_out reports how many packets the relay edited,
+ * so a test can prove its tampering actually happened. */
+static bool connect_through_relay(relay_mode_t mode, uint16_t server_port, uint16_t relay_port,
+                                  int *tampered_out) {
+    relay_t r;
+    memset(&r, 0, sizeof(r));
+    r.mode = mode;
+    r.server_addr = loopback_addr(server_port);
+    r.client_side = raw_udp_socket(100);
+    r.server_side = raw_udp_socket(100);
+    struct sockaddr_in bind_to = loopback_addr(relay_port);
+    int rc = bind(r.client_side, (struct sockaddr *)&bind_to, sizeof(bind_to));
+    ASSERT_EQ(rc, 0);
+
+    wn_config_t scfg, ccfg;
+    wn_config_default(&scfg);
+    wn_config_default(&ccfg);
+    scfg.channel_count = 4;
+    ccfg.channel_count = 4;
+    wn_endpoint_t *server = NULL, *client = NULL;
+    wn_address_t saddr = addr("127.0.0.1", server_port);
+    ASSERT_EQ(wn_server_create(&saddr, &scfg, &server), WN_OK);
+    ASSERT_EQ(wn_client_create(&ccfg, &client), WN_OK);
+
+    pthread_t th;
+    ASSERT_EQ(pthread_create(&th, NULL, relay_main, &r), 0);
+
+    wn_address_t via_relay = addr("127.0.0.1", relay_port);
+    wn_peer_id_t peer = 0;
+    ASSERT_EQ(wn_connect(client, &via_relay, &peer), WN_OK);
+
+    wn_event_t ev;
+    bool connected = false;
+    for (int i = 0; i < 160 && !connected; i++) { /* up to ~8s, past the 5s handshake timeout */
+        if (wn_poll_event(client, &ev, 50)) {
+            if (ev.event_type == WN_EVENT_CONNECTED) connected = true;
+            if (ev.event_type == WN_EVENT_CONNECT_FAILED) break;
+        }
+    }
+
+    atomic_store(&r.stop, true);
+    pthread_join(th, NULL);
+    *tampered_out = atomic_load(&r.tampered);
+    wn_endpoint_destroy(client);
+    wn_endpoint_destroy(server);
+    close(r.client_side);
+    close(r.server_side);
+    return connected;
+}
+
+TEST(test_relay_without_tampering_connects) {
+    /* Control: proves the relay itself is transparent, so the two failures
+     * below are caused by the tampering and not by the harness. */
+    int tampered = 0;
+    ASSERT_TRUE(connect_through_relay(RELAY_PASS_THROUGH, 34920, 34921, &tampered));
+    ASSERT_EQ(tampered, 0);
+}
+
+TEST(test_tampered_challenge_capabilities_break_handshake) {
+    int tampered = 0;
+    bool connected = connect_through_relay(RELAY_TAMPER_CHALLENGE_CAPS, 34922, 34923, &tampered);
+    ASSERT_TRUE(tampered >= 1);
+    ASSERT_FALSE(connected);
+}
+
+TEST(test_tampered_request_channel_count_breaks_handshake) {
+    int tampered = 0;
+    bool connected = connect_through_relay(RELAY_TAMPER_REQUEST_CHANNELS, 34924, 34925, &tampered);
+    ASSERT_TRUE(tampered >= 1);
+    ASSERT_FALSE(connected);
+}
+
+/* ---- discovery reflection bound ----
+ *
+ * Discovery probes are unauthenticated UDP whose source address can be
+ * spoofed, so a server that answers a small probe with a bigger reply can be
+ * used to aim traffic at a victim. The server therefore only answers probes
+ * that are at least as large as the largest reply it can send, which makes
+ * the reply never larger than the probe. */
+
+static int discovery_probe_roundtrip(uint16_t game_port, uint16_t disc_port, size_t probe_len,
+                                     size_t *reply_len_out) {
+    wn_config_t cfg; wn_config_default(&cfg);
+    /* Longer than WN_SERVER_NAME_MAX so the reply is as large as it can get. */
+    cfg.server_name = "0123456789012345678901234567890123456789012345678901234567890123456789";
+    wn_endpoint_t *server = NULL;
+    wn_address_t bind_addr = addr("127.0.0.1", game_port);
+    ASSERT_EQ(wn_server_create(&bind_addr, &cfg, &server), WN_OK);
+    ASSERT_EQ(wn_discovery_enable(server, disc_port), WN_OK);
+
+    int raw = raw_udp_socket(300);
+    struct sockaddr_in dst = loopback_addr(disc_port);
+    uint8_t req[512];
+    memset(req, 0, sizeof(req));
+    req[0] = WN_PKT_DISCOVERY_REQUEST;
+    wn_put_u32(req + 1, WN_MAGIC);
+    wn_put_u32(req + 5, 0xABCD1234u);
+    ASSERT_TRUE(probe_len <= sizeof(req));
+    ASSERT_TRUE(sendto(raw, req, probe_len, 0, (struct sockaddr *)&dst, sizeof(dst)) >= 0);
+
+    uint8_t buf[512];
+    ssize_t n = recv(raw, buf, sizeof(buf), 0);
+    int got = (n >= 1 && buf[0] == WN_PKT_DISCOVERY_RESPONSE);
+    *reply_len_out = got ? (size_t)n : 0;
+
+    close(raw);
+    wn_endpoint_destroy(server);
+    return got;
+}
+
+TEST(test_discovery_probe_shorter_than_max_reply_gets_no_answer) {
+    /* The bare 9-byte header and a probe one byte short of the padded size
+     * must both be ignored. */
+    size_t reply = 0;
+    ASSERT_FALSE(discovery_probe_roundtrip(34926, 34927, WN_DISCOVERY_REQUEST_SIZE, &reply));
+    ASSERT_FALSE(discovery_probe_roundtrip(34928, 34929, WN_DISCOVERY_REQUEST_PADDED_SIZE - 1, &reply));
+}
+
+TEST(test_discovery_padded_probe_answered_and_reply_not_larger) {
+    size_t reply = 0;
+    ASSERT_TRUE(discovery_probe_roundtrip(34931, 34933, WN_DISCOVERY_REQUEST_PADDED_SIZE, &reply));
+    ASSERT_TRUE(reply > 0);
+    ASSERT_TRUE(reply <= WN_DISCOVERY_REQUEST_PADDED_SIZE);
+}
+
+TEST(test_discovery_client_probe_is_padded) {
+    /* The library's own probe must meet the server's size requirement. */
+    wn_config_t cfg; wn_config_default(&cfg);
+    wn_endpoint_t *client = NULL;
+    int raw = raw_udp_socket(300);
+    struct sockaddr_in bind_addr = loopback_addr(34934);
+    ASSERT_EQ(bind(raw, (struct sockaddr *)&bind_addr, sizeof(bind_addr)), 0);
+    ASSERT_EQ(wn_client_create(&cfg, &client), WN_OK);
+    if (wn_discovery_probe(client, 34934, 200) != WN_OK) SKIP_TEST("wn_discovery_probe failed");
+
+    uint8_t buf[512];
+    ssize_t n = recv(raw, buf, sizeof(buf), 0);
+    if (n < 0) SKIP_TEST("no probe captured on loopback");
+    ASSERT_EQ(buf[0], WN_PKT_DISCOVERY_REQUEST);
+    ASSERT_TRUE(n >= (ssize_t)WN_DISCOVERY_REQUEST_PADDED_SIZE);
+
+    close(raw);
+    wn_endpoint_destroy(client);
+}
+
 int main(void) {
     printf("=== integration tests (real UDP sockets) ===\n");
     RUN_TEST(test_server_challenge_retransmit_roundtrips_at_full_length);
@@ -1937,5 +2155,11 @@ int main(void) {
     RUN_TEST(test_reliable_ordered_survives_full_event_queue);
     RUN_TEST(test_server_clamps_negotiated_channel_count);
     RUN_TEST(test_udp_flood_does_not_starve_connection_ticks);
+    RUN_TEST(test_relay_without_tampering_connects);
+    RUN_TEST(test_tampered_challenge_capabilities_break_handshake);
+    RUN_TEST(test_tampered_request_channel_count_breaks_handshake);
+    RUN_TEST(test_discovery_probe_shorter_than_max_reply_gets_no_answer);
+    RUN_TEST(test_discovery_padded_probe_answered_and_reply_not_larger);
+    RUN_TEST(test_discovery_client_probe_is_padded);
     TEST_SUMMARY();
 }

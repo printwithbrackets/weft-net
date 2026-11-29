@@ -4,6 +4,7 @@ build/
 *.so
 *.dylib
 *.dll
+*.patch
 __pycache__/
 *.pyc
 target/

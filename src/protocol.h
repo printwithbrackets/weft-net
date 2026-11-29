@@ -14,6 +14,11 @@
  *   byte 0       : packet_type (wn_packet_type_t)
  *   ...          : type-specific fields, see structs below
  *
+ * Session keys are derived from the X25519 shared secret with the
+ * CONNECT_REQUEST and CONNECT_CHALLENGE bytes as HKDF info (see
+ * derive_session_keys in endpoint.c), so both peers must have seen identical
+ * handshake packets or their keys differ.
+ *
  * For encrypted types (DATA, ACK, KEEPALIVE, DISCONNECT, CONNECT_ACCEPTED):
  *   byte 0       : packet_type
  *   bytes 1-8    : connection_id (u64)            \_ AAD (authenticated,
@@ -25,6 +30,7 @@
 #define WEFT_NET_PROTOCOL_H
 
 #include <stdint.h>
+#include "../include/weft_net.h"
 
 #define WN_MAGIC 0x574E4B31u /* "WNK1" */
 
@@ -179,6 +185,9 @@ typedef enum {
  *   u8  type
  *   u32 magic
  *   u32 nonce (echoed back, lets client match replies to probes)
+ *   u8  padding[]  (zero bytes up to WN_DISCOVERY_REQUEST_PADDED_SIZE. A
+ *                   server ignores shorter probes so that its reply is never
+ *                   larger than the probe that triggered it.)
  */
 #define WN_DISCOVERY_REQUEST_SIZE (1 + 4 + 4)
 
@@ -192,5 +201,8 @@ typedef enum {
  *   u8  name[name_len]
  */
 #define WN_DISCOVERY_RESPONSE_MIN_SIZE (1 + 4 + 2 + 4 + 4 + 1)
+
+/* Smallest probe a server will answer. Equal to the largest possible reply. */
+#define WN_DISCOVERY_REQUEST_PADDED_SIZE (WN_DISCOVERY_RESPONSE_MIN_SIZE + WN_SERVER_NAME_MAX)
 
 #endif /* WEFT_NET_PROTOCOL_H */
