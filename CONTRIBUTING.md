@@ -97,6 +97,7 @@ think it warrants care in how details are shared.
 - [ ] Builds warning-free (`make`)
 - [ ] `make test` passes, including any new tests
 - [ ] New/changed public API documented in `include/weft_net.h`'s comments
+- [ ] User-visible change noted under "Unreleased" in `CHANGELOG.md`
 - [ ] If the wire format changed: `WN_PROTOCOL_VERSION` bumped and the
       change noted in the PR description
 - [ ] If a security-relevant assumption changed: called out explicitly

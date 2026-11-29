@@ -95,8 +95,13 @@ extern "C" {
  * v4: the DATA header gains a u8 ack_valid, so "no ack yet" is no longer
  * indistinguishable from "I have sequence 0" (header and ACK payload each
  * grow by one byte).
- * v5: ack_bits widens from u32 to u64 (WN_ACK_WINDOW_BITS = 64). */
-#define WN_PROTOCOL_VERSION 5
+ * v5: ack_bits widens from u32 to u64 (WN_ACK_WINDOW_BITS = 64).
+ * v6: session keys are derived with the CONNECT_REQUEST and CONNECT_CHALLENGE
+ * bytes as HKDF info, so tampering with either in flight breaks the
+ * handshake instead of silently changing negotiated parameters. Discovery
+ * probes are zero-padded to the size of the largest reply and servers ignore
+ * smaller ones, so a reply can never be larger than its probe. */
+#define WN_PROTOCOL_VERSION 6
 
 /* ----------------------------------------------------------------------- */
 /* Capabilities (exchanged during the handshake; negotiated = AND of both)  */

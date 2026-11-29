@@ -209,7 +209,7 @@ dist: all $(BUILD_DIR)/weft_net.pc
 	cp include/weft_net.h $(BUILD_DIR)/dist/weft-net-$(VERSION)/include/
 	cp $(STATIC_LIB) $(SHARED_LIB) $(BUILD_DIR)/dist/weft-net-$(VERSION)/lib/
 	cp $(BUILD_DIR)/weft_net.pc $(BUILD_DIR)/dist/weft-net-$(VERSION)/lib/pkgconfig/
-	cp LICENSE README.md $(BUILD_DIR)/dist/weft-net-$(VERSION)/
+	cp LICENSE README.md CHANGELOG.md $(BUILD_DIR)/dist/weft-net-$(VERSION)/
 	cp examples/echo_server.c examples/echo_client.c $(BUILD_DIR)/dist/weft-net-$(VERSION)/examples/
 	tar -C $(BUILD_DIR)/dist -czf $(BUILD_DIR)/weft-net-$(VERSION).tar.gz weft-net-$(VERSION)
 	@echo "Created $(BUILD_DIR)/weft-net-$(VERSION).tar.gz"
